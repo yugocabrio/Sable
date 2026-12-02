@@ -82,6 +82,26 @@ def eq_const(F, xs, y):
     return e
 
 
+def sparse_indicator(pt, positions):
+    """MLE of i -> [i in positions] (distinct integers below 2^n) at pt (D, n): a sum of eq rows, O(len n)
+    instead of folding the 2^n vector (e.g. the diagonal tiles of the causal tile list)."""
+    D, n = pt.shape
+    F = fe(D)
+    # F.c of the point's own column views keeps their provenance in the recursive verifier (a plain tuple would be
+    # linked by value only, as in gkr.prefix_eq)
+    xs = [F.c(pt[:, j]) for j in range(n)]
+    nx = [F.sub(F.one, x) for x in xs]
+    acc = F.zero
+    for y in positions:
+        assert 0 <= y < (1 << n), (y, n)
+        e = None
+        for j in range(n):
+            f = xs[j] if (y >> j) & 1 else nx[j]
+            e = f if e is None else F.mul(e, f)
+        acc = F.add(acc, F.one if e is None else e)
+    return np.array(acc, dtype=np.int64)
+
+
 def eq_rows(F, xs, R):
     """eq(xs, r) for r < R as a list of D-tuples (R = 2^len(xs))."""
     t = [F.one]

@@ -2363,6 +2363,9 @@ class Proto:
             if not sel:
                 continue
             idx = self.tile_sub(sel)
+            # the verifier's weights over a domain that covers the whole tile list (positions 0..B ntile-1):
+            # closed forms (gkr.prefix_eq) instead of eq tables over the tile list (see nd_product, m_claims)
+            closed = not ctx.P and self._whole_tile_list(sel)
             if ctx.mode == "commit" and gate == "diag" and all("hist" in Wt().att[g] for g in gs):
                 # multiplicities of the softmax lookups from the witness's histogram of x: the
                 # same chunks, in the order tables.count takes them, without rebuilding the columns
@@ -2382,8 +2385,14 @@ class Proto:
                             kind=COL, c=14, shared=True)
             if gate == "diag":
                 dgt = _dlist(sh, [1 if sh.tiles[k][0] == sh.tiles[k][1] else 0 for k in sel] * sh.B)
+                # the verifier's diagonal-tile indicator: B nt1 nonzero entries, a sum of eq rows (O(B nt1 bits))
+                # instead of folding the padded tile vector (O(B ntile) ops in the recursive verifier)
+                dpos = lambda sel=sel: [s_ * len(sel) + j for s_ in range(sh.B) for j, k in enumerate(sel)
+                                        if sh.tiles[k][0] == sh.tiles[k][1]]       # built when the verifier evaluates
                 dg = db.col("diag", lambda dgt=dgt: f32(dgt),
-                            R_pub(ctx, lambda pt, dgt=dgt: mle_host(ctx, _pad2(dgt), pt).reshape(-1, 1)), kind=ROW, c=14)
+                            R_pub(ctx, lambda pt, dgt=dgt, dpos=dpos: mle_pub(
+                                ctx, lambda: mlepub.sparse_indicator(pt, dpos()),
+                                lambda: mle_host(ctx, _pad2(dgt), pt)).reshape(-1, 1)), kind=ROW, c=14)
                 mk = 1 - dg * (1 - mk)
             for g in gs:
                 q = f"{l}.g{g}."
@@ -2408,13 +2417,14 @@ class Proto:
                     (pm_, vm_), = ctx.take((l, g, i, dname, "Mt"))
                     (pa_, va_), = ctx.take((l, g, i, dname, "acc"))
                     if src is None:
-                        src = [pt_[:, :14], self.sub_eq(idx, pt_[:, 14:]), []]
+                        src = [pt_[:, :14], ("prefix", pt_[:, 14:]) if closed else self.sub_eq(idx, pt_[:, 14:]), []]
                         pm0, pa0 = pm_, pa_
                     src[2].append(vals_[:, 0])
                     vms.append(vm_[:, 0])
                     vas.append(va_[:, 0])
                 with self.tm("a.rowmax"):
-                    self.m_claims(l, g, pm0[:, :TILE], self.sub_eq(idx, pm0[:, TILE:]), vms)
+                    self.m_claims(l, g, pm0[:, :TILE], ("prefix", pm0[:, TILE:]) if closed
+                                  else self.sub_eq(idx, pm0[:, TILE:]), vms)
                 with self.tm("a.accred"):
                     self.acc_reduce(l, g, pa0[:, :2 * TILE], self.sub_eq(idx, pa0[:, 2 * TILE:]), vas)
                 self._pdom.setdefault((l, g), []).append(src)
@@ -2519,6 +2529,24 @@ class Proto:
         s_ = _dlist(sh, sel)
         return (torch.arange(sh.B, device=_dev()).unsqueeze(1) * sh.ntile + s_.unsqueeze(0)).reshape(-1)
 
+    def _whole_tile_list(self, sel):
+        """True if the per-sequence tile subset sel is the whole tile list in its own order, so the domain's block b
+        is tile position b (tile_sub is the identity); the closed forms of the verifier's tile weights need that."""
+        return list(sel) == list(range(len(self.sh.tiles)))
+
+    def _tile_row_sum(self, rb, rr):
+        """sum_r eq(rr, r) sum_{t in row r} eq(rb, t) over the whole tile list: row r = seq nt1 + a owns the tiles
+        seq ntile + a (a + 1) / 2 + b, b <= a, a contiguous run, so each inner sum is a difference of two prefix sums
+        of eq(rb, .) (gkr.prefix_eq, O(bits) ops each): O(B nt1 bits) instead of O(B ntile)."""
+        sh, F = self.sh, self.ctx.F
+        bounds = [s_ * sh.ntile + a * (a + 1) // 2 for s_ in range(sh.B) for a in range(sh.nt1)] + [sh.B * sh.ntile]
+        pre = [F.zero if b == 0 else gkr.prefix_eq(rb, b) for b in bounds]
+        e = mlepub.eq_rows(F, [F.c(rr[:, j]) for j in range(rr.shape[1])], len(bounds) - 1)
+        acc = F.zero
+        for r in range(len(bounds) - 1):
+            acc = F.add(acc, F.mul(e[r], F.sub(pre[r + 1], pre[r])))
+        return acc
+
     def sub_eq(self, idx, rb):
         """Weights over the full tile list of a claim on a sub-domain: eq(rb, k) at position idx[k]."""
         K = self.tile_ix()[3].numel()
@@ -2617,14 +2645,16 @@ class Proto:
         ts, ta, tb_, dst, src = self.tile_ix()
         nr = sh.B * sh.nt1
         grp = sh.grp
-        c = group_sum(wt, dst, nr)
-        Wrow = G.mul(c.repeat_interleave(1 << TILE, dim=1).contiguous(), self.eqt(px).repeat(1, nr).contiguous())
+        # wt ("prefix", rb): the verifier's weights eq(rb, t) over the whole tile list, summed per row in closed form
+        c = None if isinstance(wt, tuple) else group_sum(wt, dst, nr)
         W = (lambda: self.wit_of(l)) if ctx.P else None
         bw = ctx.chal(grp)
         claim = ctx.claimsum(bw, vms)
 
         def tabs():
             Wl = W()
+            # the public row weights are a prover table only (the verifier checks their MLE below)
+            Wrow = G.mul(c.repeat_interleave(1 << TILE, dim=1).contiguous(), self.eqt(px).repeat(1, nr).contiguous())
             rQ = rm(Wl.rQ[:, g * grp * sh.dh:(g + 1) * grp * sh.dh], sh.ldh)       # [head][row][c]
             Kg = torch.cat([f32(Wl.att[g]["Kg"][i]) for i in range(grp)])
             return [Tab(Wrow, ROW, sh.ldh, shared=True), Tab(rQ, FULL), Tab(Kg, FULL)]
@@ -2633,8 +2663,15 @@ class Proto:
                                 tabs=tabs if ctx.proving else None, terms=[(np.array(F.one), [0, 1, 2])], bw=bw)
         if not ctx.P:
             rm_ = rho[:, sh.ldh:]
-            s_ = np.asarray(G.dot(c, self.eqt(rm_[:, TILE:])[:, :nr].contiguous()), dtype=np.int64)
-            if F.mul(F.c(s_), eq_point(F, px, rm_[:, :TILE])) != F.c(fin[0][:, 0]):
+            if c is None:
+                s_ = self._tile_row_sum(wt[1], rm_[:, TILE:])
+                if os.environ.get("ZK_MLECHECK"):
+                    ref = group_sum(self.sub_eq(torch.arange(sh.B * sh.ntile, device=_dev()), wt[1]), dst, nr)
+                    ref = np.asarray(G.dot(ref, self.eqt(rm_[:, TILE:])[:, :nr].contiguous()), dtype=np.int64)
+                    assert np.array_equal(fred(np.asarray(s_, dtype=np.int64)), fred(ref)), "closed-form row weights"
+            else:
+                s_ = F.c(np.asarray(G.dot(c, self.eqt(rm_[:, TILE:])[:, :nr].contiguous()), dtype=np.int64))
+            if F.mul(s_, eq_point(F, px, rm_[:, :TILE])) != F.c(fin[0][:, 0]):
                 raise ValueError("row max weights")
         ctx.claim(f"{l}.rQ", rho, {g * grp + i: fin[1][:, i] for i in range(grp)})
         ctx.claim(f"{l}.g{g}.Kg", rho, {i: fin[2][:, i] for i in range(grp)})
@@ -2798,12 +2835,18 @@ class Proto:
         nt = nbits(K)
         srcs = []
         for idx_, rowp in enumerate((pm, pd)):
-            w = G.mul(self.eqt(rowp[:, TILE:])[:, dst].contiguous(), self.eqt(rho[:, TILE:])[:, src].contiguous())
+            # weights eq(row point, row(t)) eq(rho, col(t)) over the tile list: a prover table; the verifier
+            # evaluates their MLE at rt by rows below ("rows" marker), without the K products
+            w = ("rows", rowp[:, TILE:]) if not ctx.P else \
+                G.mul(self.eqt(rowp[:, TILE:])[:, dst].contiguous(), self.eqt(rho[:, TILE:])[:, src].contiguous())
             srcs.append([cat(rho[:, :TILE], rowp[:, :TILE]), w, [fin[idx_][:, i] for i in range(sh.grp)]])
         srcs += self._pdom.pop((l, g), [])
         ns = len(srcs)
         pts, wts = [s_[0] for s_ in srcs], []
         for s_ in srcs:
+            if isinstance(s_[1], tuple):        # verifier: closed-form ("prefix") or row-grouped ("rows") weights below
+                wts.append(None)
+                continue
             w = torch.zeros((ctx.D, 1 << nt), dtype=torch.int32, device=_dev())
             w[:, :K] = s_[1]
             wts.append(w)
@@ -2832,9 +2875,34 @@ class Proto:
             return out
         rt, fp = ctx.sumcheck(b"nd-tiles", nt, 1, [(FULL, 0)] * (ns + ns * sh.grp), np.array(claim),
                               tabs=ptabs if ctx.proving else None, terms=terms)
+        U = None
         for idx_ in range(ns):
-            if not ctx.P:
-                ev = np.asarray(G.dot(wts[idx_], self.eqt(rt)), dtype=np.int64)
+            if not ctx.P and wts[idx_] is None and srcs[idx_][1][0] == "rows":
+                # sum_t eq(rowp, row(t)) eq(rho, col(t)) eq(rt, t) = sum_r eq(rowp, r) U_r with
+                # U_r = sum_{t in row r} eq(rho, col(t)) eq(rt, t), shared by the two N/D sources
+                if U is None:
+                    ert = self.eqt(rt)[:, :K].contiguous()
+                    U = group_sum(G.mul(self.eqt(rho[:, TILE:])[:, src].contiguous(), ert), dst, sh.B * sh.nt1)
+                rowq = srcs[idx_][1][1]
+                ev = np.asarray(G.dot(self.eqt(rowq)[:, :sh.B * sh.nt1].contiguous(), U), dtype=np.int64)
+                if os.environ.get("ZK_MLECHECK"):
+                    w = G.mul(self.eqt(rowq)[:, dst].contiguous(), self.eqt(rho[:, TILE:])[:, src].contiguous())
+                    ref = G.dot(w, self.eqt(rt)[:, :K].contiguous())
+                    assert np.array_equal(fred(ev), fred(np.asarray(ref, dtype=np.int64))), "row-grouped tile weights"
+                if not np.array_equal(fred(ev), fred(fp[idx_][:, 0])):
+                    raise ValueError("P tile weights")
+            elif not ctx.P and wts[idx_] is None:
+                # sum_{t < K} eq(rb, t) eq(rt, t) in O(nt) ops (gkr.prefix_eq) instead of two 2^nt tables
+                F = ctx.F
+                ev = gkr.prefix_eq(srcs[idx_][1][1], K, rt)
+                if os.environ.get("ZK_MLECHECK"):
+                    ref = G.dot(self.sub_eq(torch.arange(K, device=_dev()), srcs[idx_][1][1]), self.eqt(rt)[:, :K].contiguous())
+                    assert np.array_equal(fred(np.asarray(ev, dtype=np.int64)), fred(np.asarray(ref, dtype=np.int64))), \
+                        "closed-form tile weights"
+                if ev != F.c(fp[idx_][:, 0]):
+                    raise ValueError("P tile weights")
+            elif not ctx.P:                     # a tile subset (ATT_SPLIT): the weight vector over the K tiles
+                ev = np.asarray(G.dot(wts[idx_][:, :K].contiguous(), self.eqt(rt)[:, :K].contiguous()), dtype=np.int64)
                 if not np.array_equal(fred(ev), fred(fp[idx_][:, 0])):
                     raise ValueError("P tile weights")
             self.p_claims(f"{l}.g{g}.P", pts[idx_], rt, [fp[ns + idx_ * sh.grp + i][:, 0] for i in range(sh.grp)],
